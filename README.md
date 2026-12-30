@@ -2,7 +2,7 @@
 
 Hourly AI price forecasts for a web dashboard's forecast panel, built on GitHub Actions and a Cloudflare Worker.
 
-Every hour, GitHub Actions runs the open-source [Kronos-small](https://github.com/shiyu-coder/Kronos) model (MIT license) on CPU for each ticker in parallel. Kronos was trained on candles from 45 exchanges. Each job feeds the model the last 512 one-hour candles and samples 20 possible paths for the next 24 candles. A final job merges the results and POSTs them to your feeds Worker (`FORECAST_URL`, for example `https://<your-worker>/forecast`). The Worker checks the document and stores it in KV, and the page reads it from `GET /forecast`.
+Every hour, GitHub Actions runs the open-source [Kronos-small](https://github.com/shiyu-coder/Kronos) model (MIT license) on CPU for each ticker in parallel. Kronos was trained on candles from 45 exchanges. Each job feeds the model the last 120 one-hour candles, samples 20 possible paths for the next 24 candles, starts them from the latest price (pre-market included) and spreads them 2 times wider, because the raw range held only about half the time. A final job merges the results and POSTs them to your feeds Worker (`FORECAST_URL`, for example `https://<your-worker>/forecast`). The Worker checks the document and stores it in KV, and the page reads it from `GET /forecast`.
 
 This is model output, a statistical guess from past prices. It is not investment advice.
 
@@ -71,7 +71,8 @@ These are set as environment variables in the workflow, or locally when testing:
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `SAMPLES` | 20 | Sampled future paths per ticker. Runtime grows in step with it. |
-| `LOOKBACK` | 512 | Past candles fed to the model (512 is Kronos-small's maximum). |
+| `LOOKBACK` | 120 | Past candles fed to the model. 512 is the maximum, but long histories made the forecast run far off after the first day. |
+| `SPREAD` | 2.0 | How much wider the sampled paths are spread around their median. 1 is the raw model. |
 | `HORIZON` | 24 | Candles forecast ahead. |
 
 ## Run it locally
@@ -84,7 +85,7 @@ pip install --require-hashes --no-deps --only-binary=:all: \
 python forecast/forecast.py run --tickers NVDA --out nvda.json
 ```
 
-On a 2-core machine, one ticker with 20 samples takes about 4 minutes. A GitHub runner has 4 cores, so it's roughly twice as fast.
+On a 4-core machine, one ticker with 20 samples takes about 10 seconds plus loading the model.
 
 ## Notes
 

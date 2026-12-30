@@ -48,18 +48,20 @@ KRONOS_DIR = os.environ.get("KRONOS_DIR", os.path.join(HERE, "..", "vendor", "kr
 
 # display symbol, Yahoo symbol, TradingView symbol (for the GP link), name
 DEFAULT_TICKERS = [
+    ("ANT",   "ANT",   "NASDAQ:ANT",   "Anthropic"),
     ("NVDA",  "NVDA",  "NASDAQ:NVDA",  "Nvidia"),
-    ("AMD",   "AMD",   "NASDAQ:AMD",   "AMD"),
+    ("SPCX",  "SPCX",  "NASDAQ:SPCX",  "SpaceX"),
+    ("TSLA",  "TSLA",  "NASDAQ:TSLA",  "Tesla"),
     ("MSFT",  "MSFT",  "NASDAQ:MSFT",  "Microsoft"),
     ("AMZN",  "AMZN",  "NASDAQ:AMZN",  "Amazon"),
     ("GOOGL", "GOOGL", "NASDAQ:GOOGL", "Alphabet"),
-    ("TSLA",  "TSLA",  "NASDAQ:TSLA",  "Tesla"),
-    ("SPCX",  "SPCX",  "NASDAQ:SPCX",  "SpaceX"),
-    ("CVX",   "CVX",   "NYSE:CVX",     "Chevron"),
-    ("XOM",   "XOM",   "NYSE:XOM",     "ExxonMobil"),
-    ("PLTR",  "PLTR",  "NASDAQ:PLTR",  "Palantir"),
-    ("VXUS",  "VXUS",  "NASDAQ:VXUS",  "Total International ETF"),
-    ("VOO",   "VOO",   "AMEX:VOO",     "S&P 500 ETF"),
+    ("AVGO",  "AVGO",  "NASDAQ:AVGO",  "Broadcom"),
+    ("IBM",   "IBM",   "NYSE:IBM",     "IBM"),
+    ("MU",    "MU",    "NASDAQ:MU",    "Micron"),
+    ("OKTA",  "OKTA",  "NASDAQ:OKTA",  "Okta"),
+    ("PANW",  "PANW",  "NASDAQ:PANW",  "Palo Alto Networks"),
+    ("CRWD",  "CRWD",  "NASDAQ:CRWD",  "CrowdStrike"),
+    ("MP",    "MP",    "NYSE:MP",      "MP Materials"),
 ]
 
 MODEL_ID = "NeoQuasar/Kronos-small"
@@ -146,10 +148,16 @@ def verified_weights(repo_id):
     return folder
 
 
-LOOKBACK = int(os.environ.get("LOOKBACK", 512))   # Kronos-small's max context
+# 120 candles (about 17 trading days). With 512, Kronos-small's maximum, the forecast ran far off after the
+# first day: on 2026 prices of 13 stocks its price 24 candles ahead was wrong by 10.9% on average, against
+# 5.5% with 120. Lengths from 60 to 512 were compared on 2025, then 120 was checked on 2026 (2026-12-30).
+LOOKBACK = int(os.environ.get("LOOKBACK", 120))
 HORIZON = int(os.environ.get("HORIZON", 24))      # candles ahead
 SAMPLES = int(os.environ.get("SAMPLES", 20))      # sampled future paths per ticker
-MIN_HISTORY = 200   # Schwab keeps less intraday history than Yahoo
+# Kronos's sampled paths sit too close together: its 80% range held about half the time. Spreading the paths
+# this many times wider around their median (fitted on 2025) made it hold about 77% of the time on 2026.
+SPREAD = float(os.environ.get("SPREAD", 2.0))
+MIN_HISTORY = 120   # a new listing joins once it has this many hourly candles
 HIST_OUT = 96                                      # past candles sent to the page (the chart shows at most 96)
 PATHS_OUT = 12                                     # sample paths sent to the page
 UA = "Mozilla/5.0 (compatible; ForesightForecast/1.0)"
@@ -285,6 +293,31 @@ def fetch_candles(display, ysym):
     raise RuntimeError("; ".join(problems))
 
 
+def latest_price(ysym, last_t, last_c):
+    """The newest traded price, pre-market and after-hours included, so a forecast made before the open starts
+    from where the stock trades now. Falls back to the last candle's close."""
+    if ysym.endswith("-USD"):
+        return last_c
+    try:
+        res = _get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ysym)}"
+                        "?interval=5m&range=1d&includePrePost=true")["chart"]["result"][0]
+        bars = [(t, c) for t, c in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]) if c]
+        t, c = bars[-1]
+        # Older than the last candle, or a move too big to be real: a bad print or a split not yet in the history.
+        if t >= last_t and 0.6 < c / last_c < 1.6:
+            return float(c)
+    except Exception as e:
+        print(f"{ysym}: no latest price, using the last close ({str(e)[:80]})", file=sys.stderr)
+    return last_c
+
+
+def adjust_paths(closes, last_close, price):
+    """Start the paths from the latest price and widen them around their median by SPREAD."""
+    p = np.log(np.maximum(closes, last_close * 0.01) / last_close)
+    m = np.median(p, axis=0)
+    return price * np.exp(m + SPREAD * (p - m))
+
+
 def future_stamps(ts, n):
     """Next n candle start times, using only weekday/hour slots the market actually
     traded in over the last month. This follows the real session automatically,
@@ -323,7 +356,9 @@ def run_one(predictor, display, ysym, tvsym, name):
         df_list=[x_df] * SAMPLES, x_timestamp_list=[x_ts] * SAMPLES, y_timestamp_list=[y_ts_naive] * SAMPLES,
         pred_len=HORIZON, T=1.0, top_p=0.9, sample_count=1, verbose=False)
     closes = np.stack([p["close"].values for p in preds])           # (SAMPLES, HORIZON)
-    last = float(df["close"].iloc[-1])
+    last_close = float(df["close"].iloc[-1])
+    last = latest_price(ysym, df["ts"].iloc[-1].timestamp(), last_close)
+    closes = adjust_paths(closes, last_close, last)
     qs = {f"p{q}": [rnd(v, last) for v in np.percentile(closes, q, axis=0)] for q in (10, 25, 50, 75, 90)}
     final = closes[:, -1]
     hist = df.iloc[-HIST_OUT:]
@@ -434,7 +469,7 @@ def publish(doc):
         sys.exit("FORECAST_URL must be https")
     req = urllib.request.Request(url, data=json.dumps(doc, separators=(",", ":")).encode(), method="POST", headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + token, "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with _authed_open(req, timeout=30) as r:
         print("published:", r.status, r.read(200).decode(errors="replace"), flush=True)
 
 

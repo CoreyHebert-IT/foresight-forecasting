@@ -2,7 +2,7 @@
 #
 # Every hour: a plan job builds the ticker list (the defaults in forecast.py plus
 # anything requested from the forecast panel in the last 24 hours), one job per ticker
-# runs Kronos-small on CPU (about 2 to 4 minutes each, all in parallel), then one
+# runs Kronos-small on CPU (all in parallel), then one
 # small job merges the results and publishes them to the feeds Worker. The Worker
 # can also start this workflow for a single ticker (the "run forecast" button),
 # which passes that ticker in the `tickers` input.
