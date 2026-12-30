@@ -157,6 +157,7 @@ SAMPLES = int(os.environ.get("SAMPLES", 20))      # sampled future paths per tic
 # Kronos's sampled paths sit too close together: its 80% range held about half the time. Spreading the paths
 # this many times wider around their median (fitted on 2025) made it hold about 77% of the time on 2026.
 SPREAD = float(os.environ.get("SPREAD", 2.0))
+MAX_WATCH, MAX_EXTRAS = 40, 10   # most tickers in an hourly run: from the watch list, and on demand
 MIN_HISTORY = 120   # a new listing joins once it has this many hourly candles
 HIST_OUT = 96                                      # past candles sent to the page (the chart shows at most 96)
 PATHS_OUT = 12                                     # sample paths sent to the page
@@ -407,8 +408,9 @@ def cmd_run(args):
 
 def cmd_plan(args):
     """Ticker list for the GitHub Actions matrix, as JSON on stdout. A manual or
-    on-demand run passes --tickers; the hourly run uses the defaults plus anything
-    requested from the forecast panel in the last 24 hours."""
+    on-demand run passes --tickers. The hourly run uses the watch list the Worker sends
+    (DEFAULT_TICKERS when it sends none) plus anything requested from the forecast panel
+    in the last 24 hours."""
     if args.tickers:
         syms = [t[0] for t in tickers(args.tickers)]
     else:
@@ -419,11 +421,14 @@ def cmd_plan(args):
                 req = urllib.request.Request(url.rstrip("/") + "/extras", headers={
                     "Authorization": "Bearer " + token, "User-Agent": UA, "Accept": "application/json"})
                 with _authed_open(req, 15) as r:
-                    extra = json.loads(r.read(20000)).get("syms", [])
-                syms += [t[0] for t in tickers(",".join(extra)) if t[0] not in syms][:10]
+                    got = json.loads(r.read(20000))
+                extra, watch = got.get("syms", []), got.get("watch") or []
+                listed = [t[0] for t in tickers(",".join(watch))][:MAX_WATCH] if watch else []
+                syms = listed or syms
+                syms += [t[0] for t in tickers(",".join(extra)) if t[0] not in syms][:MAX_EXTRAS]
             except Exception as e:  # the hourly run still goes ahead with the defaults
                 print(f"could not read on-demand tickers: {e}", file=sys.stderr)
-    print(json.dumps(syms[:20]))
+    print(json.dumps(syms[:MAX_WATCH + MAX_EXTRAS]))
 
 
 def cmd_merge(args):

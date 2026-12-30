@@ -1,6 +1,7 @@
 # Foresight: AI price forecasts for a dashboard's forecast panel.
 #
-# Every hour: a plan job builds the ticker list (the defaults in forecast.py plus
+# Every hour: a plan job builds the ticker list (the watch list the Worker sends, or the defaults in
+# forecast.py, plus
 # anything requested from the forecast panel in the last 24 hours), one job per ticker
 # runs Kronos-small on CPU (all in parallel), then one
 # small job merges the results and publishes them to the feeds Worker. The Worker

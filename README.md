@@ -62,7 +62,7 @@ The Worker checks the Access sign-in token itself and requires it to be your ema
 
 ## Changing tickers
 
-Edit `DEFAULT_TICKERS` in `forecast/forecast.py`. The workflow's plan step reads that list, so nothing else needs to change. Each ticker is its own parallel job, so adding one doesn't make a run take longer. Keep the defaults plus on-demand extras at 20 or fewer, which is GitHub's free limit on jobs running at the same time.
+When the Worker's `/forecast/extras` reply includes a `watch` list, the hourly run forecasts those tickers (40 at most) and nothing here needs editing. Without one it uses `DEFAULT_TICKERS` in `forecast/forecast.py`. Each ticker is its own job. GitHub's free plan runs 20 at the same time, so a list of 40 takes about twice as long as one of 20 (a few minutes).
 
 ## Knobs
 
