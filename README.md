@@ -2,9 +2,20 @@
 
 Hourly AI price forecasts for a web dashboard's forecast panel, built on GitHub Actions and a Cloudflare Worker.
 
-Every hour, GitHub Actions runs the open-source [Kronos-small](https://github.com/shiyu-coder/Kronos) model (MIT license) on CPU for each ticker in parallel. Kronos was trained on candles from 45 exchanges. Each job feeds the model the last 120 one-hour candles, samples 20 possible paths for the next 24 candles, starts them from the latest price (pre-market included) and spreads them 2 times wider, because the raw range held only about half the time. A final job merges the results and POSTs them to your feeds Worker (`FORECAST_URL`, for example `https://<your-worker>/forecast`). The Worker checks the document and stores it in KV, and the page reads it from `GET /forecast`.
+Every hour, GitHub Actions runs the open-source [Kronos-small](https://github.com/shiyu-coder/Kronos) model (MIT license) on CPU for each ticker in parallel. Kronos was trained on candles from 45 exchanges. Each job feeds the model the last 120 one-hour candles, samples 20 possible paths for the next 24 candles, starts them from the latest price (pre-market included) and spreads them 2 times wider, because the raw range held only about half the time. A final job merges the results and POSTs them to your feeds Worker (`FORECAST_URL`, for example `https://<your-worker>/forecast`). The Worker checks the document and stores it in KV, and the page reads it from `GET /forecast`, which only answers a browser you have signed in (see "What is public").
 
 This is model output, a statistical guess from past prices. It is not investment advice.
+
+## What is public
+
+The repository, its run logs and its artifacts are public. The tickers and forecasts are not:
+
+- Jobs are numbered ("forecast 0"), and no ticker or error text is printed.
+- The ticker list and the part files passed between jobs are encrypted with `FORECAST_READ_TOKEN`.
+- An on-demand run is started with the word `requested`. The job then asks the Worker which ticker it was.
+- `GET /forecast` answers 401 unless the browser has signed in through Cloudflare Access at `/forecast/request` as `FORECAST_ADMIN_EMAIL`. That lasts 30 days per browser.
+
+What anyone can still see is how many tickers run, when, and `DEFAULT_TICKERS`, the list used when the Worker sends none. Anything typed into "Run workflow" by hand is public too, so leave it blank.
 
 ## Where the candles come from
 
@@ -26,16 +37,18 @@ Deploy the Schwab Worker before the feeds Worker so the binding works as soon as
 1. Create a new public GitHub repository and upload everything in this folder. Keep the `.github` folder, since that's where the schedule lives. It has to be public because this hourly schedule would use up a private repository's free Actions minutes in under a week, while public repositories get unlimited minutes. Nothing secret is stored in the code.
 2. Make two different long random tokens, for example with `openssl rand -hex 32` twice, or any password generator set to 64 characters:
    - `FORECAST_TOKEN` publishes forecasts. Only the final publish job gets it.
-   - `FORECAST_READ_TOKEN` can only read the on-demand ticker list and Schwab fallback candles. The per-ticker jobs get this one, so even a compromised package in those jobs couldn't publish fake forecasts.
+   - `FORECAST_READ_TOKEN` can only read the on-demand ticker list and Schwab fallback candles. It also encrypts the ticker list and part files. The per-ticker jobs get this one, so even a compromised package in those jobs couldn't publish fake forecasts.
 3. Give each token to both sides:
    - Worker: from the feeds Worker's folder, run `npx wrangler secret put FORECAST_TOKEN` and `npx wrangler secret put FORECAST_READ_TOKEN`, pasting the matching token each time.
    - GitHub: open the repo's Settings > Secrets and variables > Actions. Under Secrets, add both with the same values. Under Variables, add `FORECAST_URL` = your Worker's forecast URL, for example `https://<your-worker>/forecast`.
 4. Open the Actions tab, select Foresight forecasts, then click Run workflow to run it once by hand. After that it runs at minute 7 of every hour.
 5. Check your Worker's `/health` route. The `forecast` field should show the run time and the number of tickers.
 
-## On-demand forecasts for any ticker
+## Signing in, and on-demand forecasts for any ticker
 
-Ask the forecast panel for a ticker that isn't on the list, for example AMD, and it offers a RUN FORECAST FOR AMD button. It opens the Worker's `/forecast/request?sym=AMD` page in a new tab. Cloudflare Access asks you to sign in, you confirm, and the Worker starts this workflow for that one ticker. The forecast shows up in the panel about 3 to 5 minutes later, and the ticker stays in the hourly run for 24 hours. A ticker Yahoo doesn't know shows "could not be forecast" with the reason.
+The Cloudflare Access app below is needed for both: the forecast panel's SIGN IN link and the on-demand runs. For signing in alone, skip the GitHub token.
+
+Ask the forecast panel for a ticker that isn't on the list, for example AMD, and it offers a RUN FORECAST FOR AMD button. It opens the Worker's `/forecast/request?sym=AMD` page in a new tab. Cloudflare Access asks you to sign in, you confirm, and the Worker starts this workflow for that one ticker, without naming it. The forecast shows up in the panel about 3 to 5 minutes later, and the ticker stays in the hourly run for 24 hours. A ticker Yahoo doesn't know shows "could not be forecast" with the reason.
 
 To set it up once:
 

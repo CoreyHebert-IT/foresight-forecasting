@@ -6,7 +6,11 @@
 # runs Kronos-small on CPU (all in parallel), then one
 # small job merges the results and publishes them to the feeds Worker. The Worker
 # can also start this workflow for a single ticker (the "run forecast" button),
-# which passes that ticker in the `tickers` input.
+# which passes the word "requested"; plan then asks the Worker which ticker it was.
+#
+# This repository and its run logs are public, so no ticker is ever printed. The plan job
+# encrypts the list with FORECAST_READ_TOKEN, jobs are numbered, and part files are
+# encrypted too. Don't type tickers into "Run workflow": that input shows in the log.
 #
 # Keep this repository PUBLIC. GitHub Actions minutes are free and unlimited for
 # public repositories, and this schedule would use far more than a private
@@ -17,7 +21,7 @@
 #   secret   FORECAST_TOKEN       publish token, same value as the Worker secret;
 #                                 given to the publish job only
 #   secret   FORECAST_READ_TOKEN  read-only token (extras, Schwab candles), same
-#                                 value as the Worker secret; plan and forecast jobs
+#                                 value as the Worker secret; every job
 #   variable FORECAST_URL    your Worker's forecast URL, e.g. https://<your-worker>/forecast
 #
 # Supply chain: the Kronos code is a reviewed copy in vendor/kronos (no clone at
@@ -36,28 +40,30 @@ on:
   workflow_dispatch:         # "Run workflow" button, and on-demand runs from the Worker
     inputs:
       tickers:
-        description: "Comma-separated tickers (blank = the full hourly list)"
+        description: "Leave blank for the full hourly list (anything typed here is public)"
         required: false
         default: ""
 
 permissions:
   contents: read
 
-# Hourly runs replace each other; an on-demand run for one ticker never cancels
-# (or is cancelled by) the hourly run.
+# Hourly runs replace each other. On-demand runs wait for each other and never cancel
+# (or are cancelled by) the hourly run.
 concurrency:
-  group: foresight-${{ github.event.inputs.tickers || 'hourly' }}
-  cancel-in-progress: true
+  group: foresight-${{ github.event.inputs.tickers && 'ondemand' || 'hourly' }}
+  cancel-in-progress: ${{ !github.event.inputs.tickers }}
 
 env:
   PYTHON_VERSION: "3.12"
+  HIDE_NAMES: "1"
 
 jobs:
   plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     outputs:
-      tickers: ${{ steps.plan.outputs.tickers }}
+      slots: ${{ steps.plan.outputs.slots }}
+      list: ${{ steps.plan.outputs.list }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
@@ -70,18 +76,18 @@ jobs:
           FORECAST_URL: ${{ vars.FORECAST_URL }}
           FORECAST_READ_TOKEN: ${{ secrets.FORECAST_READ_TOKEN }}
           INPUT_TICKERS: ${{ github.event.inputs.tickers }}
-        run: echo "tickers=$(python forecast/forecast.py plan --tickers "$INPUT_TICKERS")" >> "$GITHUB_OUTPUT"
+        run: python forecast/forecast.py plan --github --tickers "$INPUT_TICKERS" >> "$GITHUB_OUTPUT"
 
   forecast:
+    name: forecast ${{ matrix.slot }}
     needs: plan
-    if: ${{ needs.plan.outputs.tickers != '[]' }}
+    if: ${{ needs.plan.outputs.slots != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # The default list lives in DEFAULT_TICKERS in forecast.py.
-        ticker: ${{ fromJSON(needs.plan.outputs.tickers) }}
+        slot: ${{ fromJSON(needs.plan.outputs.slots) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
@@ -109,18 +115,19 @@ jobs:
 
       - name: Forecast
         env:
-          TICKER: ${{ matrix.ticker }}
+          SLOT: ${{ matrix.slot }}
+          TICKER_LIST: ${{ needs.plan.outputs.list }}
           # Read-only token, only for the Schwab fallback (used when Yahoo fails),
           # which goes through the feeds Worker. It can't publish forecasts, and
           # the Schwab login itself never reaches GitHub.
           FORECAST_URL: ${{ vars.FORECAST_URL }}
           FORECAST_READ_TOKEN: ${{ secrets.FORECAST_READ_TOKEN }}
-        run: python forecast/forecast.py run --tickers "$TICKER" --out part.json
+        run: python forecast/forecast.py run --slot "$SLOT" --out part.enc
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
         with:
           name: part-${{ strategy.job-index }}
-          path: part.json
+          path: part.enc
           retention-days: 1
 
   publish:
@@ -146,4 +153,5 @@ jobs:
         env:
           FORECAST_URL: ${{ vars.FORECAST_URL }}
           FORECAST_TOKEN: ${{ secrets.FORECAST_TOKEN }}
+          FORECAST_READ_TOKEN: ${{ secrets.FORECAST_READ_TOKEN }}   # opens the part files
         run: python forecast/forecast.py merge parts --publish

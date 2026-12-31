@@ -5,10 +5,12 @@ open-source Kronos-small model (MIT, see vendor/kronos).
 Runs every hour on GitHub Actions (see .github/workflows/forecast.yml):
   run    one job per ticker, in parallel: pulls recent 1-hour candles from Yahoo
          Finance, feeds the last LOOKBACK candles to Kronos-small and samples
-         SAMPLES possible paths for the next HORIZON candles. Writes part.json.
+         SAMPLES possible paths for the next HORIZON candles. Writes part.enc.
   merge  collects the parts and sends one document (quantile bands, a few sample
          paths, chance of closing higher) to the feeds Worker at FORECAST_URL,
-         which stores it in KV and serves it to the page at GET /forecast.
+         which stores it in KV and serves it, to the signed-in owner, at GET /forecast.
+
+The repository is public, so the workflow hides which tickers it runs: see HIDE_NAMES below.
 
   python forecast.py plan [--tickers AMD]          (prints the ticker list as JSON)
   python forecast.py run --tickers NVDA --out part.json
@@ -22,7 +24,9 @@ for 24 hours, and `plan` adds them to the hourly run.
 Environment:
   FORECAST_URL    e.g. https://<your-worker>/forecast  (required to publish)
   FORECAST_TOKEN  publish secret, same value as the Worker secret (merge --publish only)
-  FORECAST_READ_TOKEN  read-only secret for /forecast/extras and /forecast/candles
+  FORECAST_READ_TOKEN  read-only secret for /forecast/extras and /forecast/candles; also encrypts
+                  the ticker list and part files
+  HIDE_NAMES      1 = never print a ticker (set in the workflow)
   KRONOS_DIR      Kronos model code (default: the reviewed copy in vendor/kronos)
   WEIGHTS_MIRROR  weights mirror (default: /weights on the FORECAST_URL host)
   SAMPLES, LOOKBACK, HORIZON, TICKERS  optional overrides
@@ -34,6 +38,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -167,6 +172,35 @@ UA = "Mozilla/5.0 (compatible; ForesightForecast/1.0)"
 SYM_RE = re.compile(r"^[A-Z][A-Z0-9]{0,5}([.\-][A-Z0-9]{1,3})?$|^[A-Z0-9]{2,10}-USD$")
 
 
+# This repository is public, and so are its run logs and artifacts. With HIDE_NAMES=1 (set in the workflow) no ticker is
+# ever printed, and the ticker list and the part files are encrypted with FORECAST_READ_TOKEN.
+HIDE = os.environ.get("HIDE_NAMES") == "1"
+
+
+def say(name, text, detail="", err=False):
+    """Print progress. `detail` can contain a ticker (URLs, error texts), so it is left out when names are hidden."""
+    print(f"{'ticker' if HIDE else name}: {text}" + (f" ({detail})" if detail and not HIDE else ""),
+          file=sys.stderr if err else sys.stdout, flush=True)
+
+
+def _openssl(data, *flags):
+    if len(os.environ.get("FORECAST_READ_TOKEN", "")) < 32:
+        sys.exit("FORECAST_READ_TOKEN must be set (32 characters or more) to keep the tickers private")
+    r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-pass", "env:FORECAST_READ_TOKEN", *flags],
+                       input=data, capture_output=True)
+    if r.returncode:
+        raise RuntimeError("openssl failed")
+    return r.stdout
+
+
+def seal(text):
+    return _openssl(text.encode(), "-salt", "-base64", "-A").decode().strip()
+
+
+def unseal(text):
+    return _openssl(text.strip().encode(), "-d", "-base64", "-A").decode()
+
+
 def tickers(arg=""):
     """(display, yahoo, tradingview, name) for each requested symbol. Known tickers
     use DEFAULT_TICKERS; any other valid symbol is looked up on Yahoo as-is
@@ -183,7 +217,7 @@ def tickers(arg=""):
             ysym = sym if sym.endswith("-USD") else sym.replace(".", "-")
             out.append((sym, ysym, None, sym))
         else:
-            print(f"skipping {sym!r}: not a ticker", file=sys.stderr)
+            say(sym, "skipped, not a ticker", err=True)
     return out
 
 
@@ -286,7 +320,7 @@ def fetch_candles(display, ysym):
             continue
         if len(df) >= MIN_HISTORY:
             if problems:
-                print(f"{display}: using {label} ({'; '.join(problems)})", flush=True)
+                say(display, f"using {label}", "; ".join(problems))
             return df, tz, name, label
         problems.append(f"{label}: only {len(df)} candles")
     if all("404" in p for p in problems[:1]) and not is_crypto:
@@ -308,7 +342,7 @@ def latest_price(ysym, last_t, last_c):
         if t >= last_t and 0.6 < c / last_c < 1.6:
             return float(c)
     except Exception as e:
-        print(f"{ysym}: no latest price, using the last close ({str(e)[:80]})", file=sys.stderr)
+        say(ysym, "no latest price, using the last close", str(e)[:80], err=True)
     return last_c
 
 
@@ -388,14 +422,16 @@ def cmd_run(args):
     model = Kronos.from_pretrained(verified_weights(MODEL_ID))
     predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
     items, errors = [], []
+    if args.slot is not None:
+        args.tickers = json.loads(unseal(os.environ["TICKER_LIST"]))[args.slot]
     for display, ysym, tvsym, name in tickers(args.tickers):
         t1 = time.time()
         try:
             items.append(run_one(predictor, display, ysym, tvsym, name))
-            print(f"{display}: ok in {time.time() - t1:.1f}s", flush=True)
+            say(display, f"ok in {time.time() - t1:.1f}s")
         except Exception as e:  # one bad ticker must not sink the run
             errors.append({"sym": display, "err": str(e)[:150]})
-            print(f"{display}: FAILED {e}", file=sys.stderr, flush=True)
+            say(display, f"FAILED, {type(e).__name__}", str(e), err=True)
     doc = build_doc(items, errors, time.time() - t0)
     write(args.out, doc)
     if args.publish:
@@ -406,42 +442,72 @@ def cmd_run(args):
         sys.exit("no tickers to forecast")
 
 
+def worker_list():
+    url, token = os.environ.get("FORECAST_URL"), os.environ.get("FORECAST_READ_TOKEN")
+    if not (url and token):
+        return None
+    req = urllib.request.Request(url.rstrip("/") + "/extras", headers={
+        "Authorization": "Bearer " + token, "User-Agent": UA, "Accept": "application/json"})
+    with _authed_open(req, 15) as r:
+        return json.loads(r.read(20000))
+
+
+def requested():
+    """The tickers just asked for. The Worker's store can take up to a minute to show a new one everywhere."""
+    for wait in (0, 15, 25, 30):
+        time.sleep(wait)
+        try:
+            got = (worker_list() or {}).get("recent") or []
+        except Exception as e:
+            print(f"could not read the Worker's list: {type(e).__name__}", file=sys.stderr)
+            got = []
+        if got:
+            return got[:MAX_EXTRAS]
+    return []
+
+
 def cmd_plan(args):
-    """Ticker list for the GitHub Actions matrix, as JSON on stdout. A manual or
-    on-demand run passes --tickers. The hourly run uses the watch list the Worker sends
+    """Ticker list for the GitHub Actions matrix. With --github it prints two step outputs: `slots`,
+    one number per ticker, and `list`, the tickers themselves, encrypted. Without it, the list as JSON.
+    A manual run passes --tickers. An on-demand run passes --tickers requested, and the Worker says
+    which tickers were asked for in the last 15 minutes. The hourly run uses the watch list the Worker sends
     (DEFAULT_TICKERS when it sends none) plus anything requested from the forecast panel
     in the last 24 hours."""
-    if args.tickers:
+    if args.tickers.strip().lower() == "requested":
+        asked = requested()
+        syms = [t[0] for t in tickers(",".join(asked))] if asked else []
+    elif args.tickers:
         syms = [t[0] for t in tickers(args.tickers)]
     else:
         syms = [t[0] for t in DEFAULT_TICKERS]
-        url, token = os.environ.get("FORECAST_URL"), os.environ.get("FORECAST_READ_TOKEN")
-        if url and token:
-            try:
-                req = urllib.request.Request(url.rstrip("/") + "/extras", headers={
-                    "Authorization": "Bearer " + token, "User-Agent": UA, "Accept": "application/json"})
-                with _authed_open(req, 15) as r:
-                    got = json.loads(r.read(20000))
-                extra, watch = got.get("syms", []), got.get("watch") or []
-                listed = [t[0] for t in tickers(",".join(watch))][:MAX_WATCH] if watch else []
-                syms = listed or syms
-                syms += [t[0] for t in tickers(",".join(extra)) if t[0] not in syms][:MAX_EXTRAS]
-            except Exception as e:  # the hourly run still goes ahead with the defaults
-                print(f"could not read on-demand tickers: {e}", file=sys.stderr)
-    print(json.dumps(syms[:MAX_WATCH + MAX_EXTRAS]))
+        try:
+            got = worker_list() or {}
+            extra, watch = got.get("syms") or [], got.get("watch") or []
+            listed = [t[0] for t in tickers(",".join(watch))][:MAX_WATCH] if watch else []
+            syms = listed or syms
+            syms += [t[0] for t in tickers(",".join(extra)) if t[0] not in syms][:MAX_EXTRAS] if extra else []
+        except Exception as e:  # the hourly run still goes ahead with the defaults
+            print(f"could not read the Worker's list: {type(e).__name__}", file=sys.stderr)
+    syms = syms[:MAX_WATCH + MAX_EXTRAS]
+    if args.github:
+        print("slots=" + json.dumps(list(range(len(syms)))))
+        print("list=" + seal(json.dumps(syms)))
+    else:
+        print(json.dumps(syms))
 
 
 def cmd_merge(args):
     items, errors, secs = [], [], 0.0
-    for path in sorted(glob.glob(os.path.join(args.dir, "**", "*.json"), recursive=True)):
+    found = [p for ext in ("json", "enc") for p in glob.glob(os.path.join(args.dir, "**", "*." + ext), recursive=True)]
+    for path in sorted(found):
         try:
             with open(path, encoding="utf-8") as f:
-                part = json.load(f)
+                part = json.loads(unseal(f.read()) if path.endswith(".enc") else f.read())
             items += part.get("items", [])
             errors += part.get("errors", [])
             secs = max(secs, part.get("runSeconds", 0))
         except Exception as e:
-            print(f"skipping {path}: {e}", file=sys.stderr)
+            print(f"skipping {path}: {type(e).__name__}", file=sys.stderr)
     order = [t[0] for t in DEFAULT_TICKERS]
     items.sort(key=lambda i: order.index(i["sym"]) if i.get("sym") in order else 99)
     doc = build_doc(items, errors, secs)
@@ -462,7 +528,7 @@ def build_doc(items, errors, secs):
 def write(path, doc):
     body = json.dumps(doc, separators=(",", ":"))
     with open(path, "w", encoding="utf-8") as f:
-        f.write(body)
+        f.write(seal(body) if path.endswith(".enc") else body)
     print(f"{path}: {len(doc['items'])} forecasts, {len(doc['errors'])} errors, {len(body) / 1024:.0f} KB", flush=True)
 
 
@@ -483,10 +549,12 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="forecast tickers")
     r.add_argument("--tickers", default="", help="comma list of display symbols, default all")
-    r.add_argument("--out", default="forecast.json")
+    r.add_argument("--slot", type=int, help="forecast one ticker: its place in the encrypted TICKER_LIST")
+    r.add_argument("--out", default="forecast.json", help="a name ending in .enc is encrypted")
     r.add_argument("--publish", action="store_true")
     pl = sub.add_parser("plan", help="print the ticker list for the workflow matrix")
-    pl.add_argument("--tickers", default="")
+    pl.add_argument("--tickers", default="", help='comma list, or "requested" for what the Worker was just asked for')
+    pl.add_argument("--github", action="store_true", help="print step outputs for the workflow")
     m = sub.add_parser("merge", help="combine part files and publish")
     m.add_argument("dir")
     m.add_argument("--out", default="forecast.json")
